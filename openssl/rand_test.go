@@ -1,0 +1,32 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package openssl_test
+
+import (
+	"testing"
+
+	"github.com/microsoft/go-crypto-openssl/openssl"
+)
+
+func TestRand(t *testing.T) {
+	_, err := openssl.RandReader.Read(make([]byte, 5))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAllocations(t *testing.T) {
+	if Asan() {
+		t.Skip("skipping allocations test with sanitizers")
+	}
+	n := int(testing.AllocsPerRun(10, func() {
+		buf := make([]byte, 32)
+		openssl.RandReader.Read(buf)
+		sink ^= buf[0]
+	}))
+	want := 0
+	if n > want {
+		t.Errorf("allocs = %d, want %d", n, want)
+	}
+}

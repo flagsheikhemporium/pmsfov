@@ -1,0 +1,13 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package osslsetup
+
+import "C"
+import "unsafe"
+
+// goString converts a C string pointer to a Go string for cgo mode
+func goString(ptr *byte) string {
+	return C.GoString((*C.char)(unsafe.Pointer(ptr)))
+}

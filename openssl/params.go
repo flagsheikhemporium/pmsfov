@@ -1,0 +1,203 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package openssl
+
+import (
+	"runtime"
+	"unsafe"
+
+	"github.com/microsoft/go-crypto-openssl/internal/ossl"
+)
+
+type addParamError struct {
+	name string
+	err  error
+}
+
+func (e addParamError) Error() string {
+	return "failed to add parameter " + e.name + ": " + e.err.Error()
+}
+
+type bnParam struct {
+	value   ossl.BIGNUM_PTR
+	private bool
+}
+
+// paramBuilder is a helper for building OSSL_PARAMs.
+// If an error occurs when adding a new parameter,
+// subsequent calls to add parameters are ignored
+// and build() will return the error.
+type paramBuilder struct {
+	bld      ossl.OSSL_PARAM_BLD_PTR
+	pinner   runtime.Pinner
+	bnToFree []bnParam
+
+	err error
+}
+
+// newParamBuilder creates a new paramBuilder.
+// [paramBuilder.finalize] must be called to free the builder.
+func newParamBuilder() *paramBuilder {
+	// Keep this function small so it can inline and the builder can stay on the
+	// caller's stack.
+	return &paramBuilder{bld: newNativeParamBuilder()}
+}
+
+// newNativeParamBuilder keeps native allocation out of the constructor's
+// inline budget so newParamBuilder can inline in both binding modes.
+//
+//go:noinline
+func newNativeParamBuilder() ossl.OSSL_PARAM_BLD_PTR {
+	bld := ossl.OSSL_PARAM_BLD_new()
+	if bld == nil {
+		// If this happens it indicates an issue allocating memory.
+		panic("openssl: failed to create OSSL_PARAM_BLD")
+	}
+	return bld
+}
+
+// finalize frees the builder.
+func (b *paramBuilder) finalize() {
+	if b.bld != nil {
+		b.pinner.Unpin()
+		for _, bn := range b.bnToFree {
+			if bn.private {
+				ossl.BN_clear_free(bn.value)
+			} else {
+				ossl.BN_free(bn.value)
+			}
+		}
+		ossl.OSSL_PARAM_BLD_free(b.bld)
+		b.bld = nil
+	}
+}
+
+// check is used internally to enforce invariants and should not be called by users of paramBuilder.
+// Returns true if it's ok to add parameters to the builder or build it.
+// Returns false if there has been an error while adding a parameter.
+// Panics if the paramBuilder has been freed, e.g. if it has already been built.
+func (b *paramBuilder) check() bool {
+	if b.err != nil {
+		return false
+	}
+	if b.bld == nil {
+		panic("openssl: paramBuilder has been freed")
+	}
+	return true
+}
+
+// build creates an OSSL_PARAM from the builder.
+// The returned OSSL_PARAM must be freed with OSSL_PARAM_free.
+// If an error occurred while adding parameters, the error is returned
+// and the OSSL_PARAM is nil. Once build() is called, the builder is finalized
+// and cannot be reused.
+func (b *paramBuilder) build() (ossl.OSSL_PARAM_PTR, error) {
+	defer b.finalize()
+	if !b.check() {
+		return nil, b.err
+	}
+	param, err := ossl.OSSL_PARAM_BLD_to_param(b.bld)
+	if err != nil {
+		return nil, err
+	}
+	return param, nil
+}
+
+// addUTF8String adds a NUL-terminated UTF-8 string to the builder.
+// size should not include the terminating NUL byte. If size is zero, then it will be calculated.
+func (b *paramBuilder) addUTF8String(name cString, value *byte, size int) {
+	if !b.check() {
+		return
+	}
+	// OSSL_PARAM_BLD_push_utf8_string calculates the size if it is zero.
+	if size == 0 {
+		size = cStringLen(value)
+	}
+	if _, err := ossl.OSSL_PARAM_BLD_push_utf8_string(b.bld, name.ptr(), unsafe.Slice(value, size)); err != nil {
+		b.err = addParamError{name.str(), err}
+	}
+}
+
+// addOctetString adds an octet string to the builder.
+// The builder only reads value; build copies it into the native parameter array.
+// The value is pinned and will be unpinned when the builder is freed.
+func (b *paramBuilder) addOctetString(name cString, value []byte) {
+	if !b.check() {
+		return
+	}
+	if value == nil {
+		// Short-circuit a nil slice: don't pass anything at all to OpenSSL.
+		// OpenSSL 3.5.6 raises an error when passed null, and expects users
+		// to not call this function at all in this case.
+		// See https://github.com/openssl/openssl/issues/30728
+		//
+		// Don't short-circuit empty slices, as they might have a meaning.
+		// For example, in KDFs an empty salt is different from a nil salt.
+		return
+	}
+	if len(value) != 0 {
+		b.pinner.Pin(&value[0])
+	}
+	if _, err := ossl.OSSL_PARAM_BLD_push_octet_string(b.bld, name.ptr(), value); err != nil {
+		b.err = addParamError{name.str(), err}
+	}
+}
+
+func cStringLen(ptr *byte) int {
+	if ptr == nil {
+		return 0
+	}
+	for n := 0; ; n++ {
+		if *(*byte)(unsafe.Pointer(uintptr(unsafe.Pointer(ptr)) + uintptr(n))) == 0 {
+			return n
+		}
+	}
+}
+
+// addInt32 adds an int32 to the builder.
+func (b *paramBuilder) addInt32(name cString, value int32) {
+	if !b.check() {
+		return
+	}
+	if _, err := ossl.OSSL_PARAM_BLD_push_int32(b.bld, name.ptr(), value); err != nil {
+		b.err = addParamError{name.str(), err}
+	}
+}
+
+// addBN adds a GOossl.BIGNUM_PTR to the builder.
+func (b *paramBuilder) addBN(name cString, value ossl.BIGNUM_PTR) {
+	if !b.check() {
+		return
+	}
+	if _, err := ossl.OSSL_PARAM_BLD_push_BN(b.bld, name.ptr(), value); err != nil {
+		b.err = addParamError{name.str(), err}
+	}
+}
+
+// addBigInt adds a BigInt to the builder.
+// The BigInt is converted using bigToBN to a BIGNUM that is freed when the builder is finalized.
+// If private is true, the BIGNUM will be cleared with BN_clear_free,
+// otherwise it will be freed with BN_free.
+func (b *paramBuilder) addBigInt(name cString, value BigInt, private bool) {
+	if !b.check() {
+		return
+	}
+	if len(value) == 0 {
+		// Nothing to do.
+		return
+	}
+	bn, err := bigToBN(value)
+	if err != nil {
+		b.err = err
+		return
+	}
+	if b.bnToFree == nil {
+		// Preallocate the slice to avoid growing it later, which would cause allocations and copies.
+		// The maximum known number of BIGNUMs to free are 8 for RSA, so we use that as the capacity.
+		b.bnToFree = make([]bnParam, 0, 8)
+	}
+	b.bnToFree = append(b.bnToFree, bnParam{bn, private})
+	b.addBN(name, bn)
+}
